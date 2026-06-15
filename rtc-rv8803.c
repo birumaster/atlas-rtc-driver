@@ -522,6 +522,10 @@ static int rv8803_probe(struct i2c_client *client,
 		.priv = client,
 	};
 
+	dev_info(&client->dev,
+		 "[rtc-lab] RV8803 probe: bus=%d addr=0x%02x\n",
+		 client->adapter->nr, client->addr);
+
 	if (!i2c_check_functionality(adapter, I2C_FUNC_SMBUS_BYTE_DATA |
 				     I2C_FUNC_SMBUS_I2C_BLOCK)) {
 		dev_err(&adapter->dev, "doesn't support I2C_FUNC_SMBUS_BYTE_DATA | I2C_FUNC_SMBUS_I2C_BLOCK\n");
