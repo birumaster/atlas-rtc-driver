@@ -16,6 +16,7 @@
 #include <linux/module.h>
 #include <linux/of_device.h>
 #include <linux/rtc.h>
+#include <linux/uaccess.h>
 
 #define RV8803_I2C_TRY_COUNT		4
 
@@ -72,7 +73,7 @@ static int rv8803_read_reg(const struct i2c_client *client, u8 reg)
 	s32 ret;
 
 	/*
-	 * There is a 61µs window during which the RTC does not acknowledge I2C
+	 * There is a 61 us window during which the RTC does not acknowledge I2C
 	 * transfers. In that case, ensure that there are multiple attempts.
 	 */
 	do
@@ -230,7 +231,7 @@ static int rv8803_set_time(struct device *dev, struct rtc_time *tm)
 {
 	struct rv8803_data *rv8803 = dev_get_drvdata(dev);
 	u8 date[7];
-	int ctrl, flags, ret;
+	int ctrl, flags, ret, restart_ret;
 
 	ctrl = rv8803_read_reg(rv8803->client, RV8803_CTRL);
 	if (ctrl < 0)
@@ -251,14 +252,16 @@ static int rv8803_set_time(struct device *dev, struct rtc_time *tm)
 	date[RV8803_YEAR]  = bin2bcd(tm->tm_year - 100);
 
 	ret = rv8803_write_regs(rv8803->client, RV8803_SEC, 7, date);
-	if (ret)
-		return ret;
 
 	/* Restart the clock */
-	ret = rv8803_write_reg(rv8803->client, RV8803_CTRL,
-			       ctrl & ~RV8803_CTRL_RESET);
+	restart_ret = rv8803_write_reg(rv8803->client, RV8803_CTRL,
+				       ctrl & ~RV8803_CTRL_RESET);
 	if (ret)
 		return ret;
+	if (restart_ret)
+		return restart_ret;
+
+	rv8803->ctrl = ctrl & ~RV8803_CTRL_RESET;
 
 	mutex_lock(&rv8803->flags_lock);
 
@@ -471,10 +474,19 @@ static int rv8803_nvram_read(void *priv, unsigned int offset,
 	return 0;
 }
 
-static struct rtc_class_ops rv8803_rtc_ops = {
+static const struct rtc_class_ops rv8803_rtc_ops = {
 	.read_time = rv8803_get_time,
 	.set_time = rv8803_set_time,
 	.ioctl = rv8803_ioctl,
+};
+
+static const struct rtc_class_ops rv8803_rtc_alarm_ops = {
+	.read_time = rv8803_get_time,
+	.set_time = rv8803_set_time,
+	.ioctl = rv8803_ioctl,
+	.read_alarm = rv8803_get_alarm,
+	.set_alarm = rv8803_set_alarm,
+	.alarm_irq_enable = rv8803_alarm_irq_enable,
 };
 
 static int rx8900_trickle_charger_init(struct rv8803_data *rv8803)
@@ -553,7 +565,12 @@ static int rv8803_probe(struct i2c_client *client,
 		dev_warn(&client->dev, "Voltage low, data loss detected.\n");
 
 	if (flags & RV8803_FLAG_AF)
-		dev_warn(&client->dev, "An alarm maybe have been missed.\n");
+		dev_warn(&client->dev, "An alarm may have been missed.\n");
+
+	err = rv8803_read_reg(client, RV8803_CTRL);
+	if (err < 0)
+		return err;
+	rv8803->ctrl = err;
 
 	rv8803->rtc = devm_rtc_allocate_device(&client->dev);
 	if (IS_ERR(rv8803->rtc))
@@ -567,10 +584,6 @@ static int rv8803_probe(struct i2c_client *client,
 		if (err) {
 			dev_warn(&client->dev, "unable to request IRQ, alarms disabled\n");
 			client->irq = 0;
-		} else {
-			rv8803_rtc_ops.read_alarm = rv8803_get_alarm;
-			rv8803_rtc_ops.set_alarm = rv8803_set_alarm;
-			rv8803_rtc_ops.alarm_irq_enable = rv8803_alarm_irq_enable;
 		}
 	}
 
@@ -584,7 +597,8 @@ static int rv8803_probe(struct i2c_client *client,
 		return err;
 	}
 
-	rv8803->rtc->ops = &rv8803_rtc_ops;
+	rv8803->rtc->ops = client->irq > 0 ? &rv8803_rtc_alarm_ops :
+					       &rv8803_rtc_ops;
 	rv8803->rtc->nvram_old_abi = true;
 	rv8803->rtc->range_min = RTC_TIMESTAMP_BEGIN_2000;
 	rv8803->rtc->range_max = RTC_TIMESTAMP_END_2099;
