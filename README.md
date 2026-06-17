@@ -1,7 +1,7 @@
 # atlas-rtc-driver
 
 这是一个独立维护的 Linux RTC 驱动源码仓库，目标芯片包括 Micro
-Crystal RV8803 以及 Epson RX8803/RX8900 I2C RTC。
+Crystal RV8803/RV8804 以及 Epson RX8803/RX8804/RX8900 I2C RTC。
 
 该驱动基于 Atlas 平台使用的 RV8803 内核驱动整理，方便在完整内核树之外进行审阅、补丁修改和外部模块构建。
 
@@ -30,7 +30,9 @@ make clean
 支持的 `compatible` 字符串：
 
 - `microcrystal,rv8803`
+- `microcrystal,rv8804`
 - `epson,rx8803`
+- `epson,rx8804`
 - `epson,rx8900`
 
 RX8900 支持的可选属性：

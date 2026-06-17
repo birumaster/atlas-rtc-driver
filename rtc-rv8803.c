@@ -56,6 +56,7 @@
 
 enum rv8803_type {
 	rv_8803,
+	rx_8804,
 	rx_8900
 };
 
@@ -216,6 +217,22 @@ static int rv8803_get_time(struct device *dev, struct rtc_time *tm)
 			date = date2;
 	}
 
+	date[RV8803_SEC] &= 0x7f;
+	date[RV8803_MIN] &= 0x7f;
+	date[RV8803_HOUR] &= 0x3f;
+	date[RV8803_WEEK] &= 0x7f;
+	date[RV8803_DAY] &= 0x3f;
+	date[RV8803_MONTH] &= 0x1f;
+
+	if (!bcd_is_valid(date[RV8803_SEC]) ||
+	    !bcd_is_valid(date[RV8803_MIN]) ||
+	    !bcd_is_valid(date[RV8803_HOUR]) ||
+	    !bcd_is_valid(date[RV8803_DAY]) ||
+	    !bcd_is_valid(date[RV8803_MONTH]) ||
+	    !bcd_is_valid(date[RV8803_YEAR]) ||
+	    !is_power_of_2(date[RV8803_WEEK]))
+		return -EINVAL;
+
 	tm->tm_sec  = bcd2bin(date[RV8803_SEC] & 0x7f);
 	tm->tm_min  = bcd2bin(date[RV8803_MIN] & 0x7f);
 	tm->tm_hour = bcd2bin(date[RV8803_HOUR] & 0x3f);
@@ -224,7 +241,7 @@ static int rv8803_get_time(struct device *dev, struct rtc_time *tm)
 	tm->tm_mon  = bcd2bin(date[RV8803_MONTH] & 0x1f) - 1;
 	tm->tm_year = bcd2bin(date[RV8803_YEAR]) + 100;
 
-	return 0;
+	return rtc_valid_tm(tm);
 }
 
 static int rv8803_set_time(struct device *dev, struct rtc_time *tm)
@@ -294,10 +311,22 @@ static int rv8803_get_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 	if (flags < 0)
 		return flags;
 
+	alarmvals[0] &= 0x7f;
+	alarmvals[1] &= 0x3f;
+	alarmvals[2] &= 0x3f;
+
+	if (!bcd_is_valid(alarmvals[0]) || !bcd_is_valid(alarmvals[1]) ||
+	    !bcd_is_valid(alarmvals[2]))
+		return -EINVAL;
+
 	alrm->time.tm_sec  = 0;
-	alrm->time.tm_min  = bcd2bin(alarmvals[0] & 0x7f);
-	alrm->time.tm_hour = bcd2bin(alarmvals[1] & 0x3f);
-	alrm->time.tm_mday = bcd2bin(alarmvals[2] & 0x3f);
+	alrm->time.tm_min  = bcd2bin(alarmvals[0]);
+	alrm->time.tm_hour = bcd2bin(alarmvals[1]);
+	alrm->time.tm_mday = bcd2bin(alarmvals[2]);
+
+	if (alrm->time.tm_min >= 60 || alrm->time.tm_hour >= 24 ||
+	    alrm->time.tm_mday < 1 || alrm->time.tm_mday > 31)
+		return -EINVAL;
 
 	alrm->enabled = !!(rv8803->ctrl & RV8803_CTRL_AIE);
 	alrm->pending = (flags & RV8803_FLAG_AF) && alrm->enabled;
@@ -310,7 +339,7 @@ static int rv8803_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct rv8803_data *rv8803 = dev_get_drvdata(dev);
 	u8 alarmvals[3];
-	u8 ctrl[2];
+	u8 regs[2];
 	int ret, err;
 
 	/* The alarm has no seconds, round up to nearest minute */
@@ -323,7 +352,7 @@ static int rv8803_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 
 	mutex_lock(&rv8803->flags_lock);
 
-	ret = rv8803_read_regs(client, RV8803_FLAG, 2, ctrl);
+	ret = rv8803_read_regs(client, RV8803_FLAG, 2, regs);
 	if (ret) {
 		mutex_unlock(&rv8803->flags_lock);
 		return ret;
@@ -334,17 +363,19 @@ static int rv8803_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 	alarmvals[2] = bin2bcd(alrm->time.tm_mday);
 
 	if (rv8803->ctrl & (RV8803_CTRL_AIE | RV8803_CTRL_UIE)) {
-		rv8803->ctrl &= ~(RV8803_CTRL_AIE | RV8803_CTRL_UIE);
-		err = rv8803_write_reg(rv8803->client, RV8803_CTRL,
-				       rv8803->ctrl);
+		u8 ctrl = rv8803->ctrl & ~(RV8803_CTRL_AIE | RV8803_CTRL_UIE);
+
+		err = rv8803_write_reg(rv8803->client, RV8803_CTRL, ctrl);
 		if (err) {
 			mutex_unlock(&rv8803->flags_lock);
 			return err;
 		}
+
+		rv8803->ctrl = ctrl;
 	}
 
-	ctrl[1] &= ~RV8803_FLAG_AF;
-	err = rv8803_write_reg(rv8803->client, RV8803_FLAG, ctrl[1]);
+	regs[0] &= ~RV8803_FLAG_AF;
+	err = rv8803_write_reg(rv8803->client, RV8803_FLAG, regs[0]);
 	mutex_unlock(&rv8803->flags_lock);
 	if (err)
 		return err;
@@ -354,15 +385,18 @@ static int rv8803_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 		return err;
 
 	if (alrm->enabled) {
-		if (rv8803->rtc->uie_rtctimer.enabled)
-			rv8803->ctrl |= RV8803_CTRL_UIE;
-		if (rv8803->rtc->aie_timer.enabled)
-			rv8803->ctrl |= RV8803_CTRL_AIE;
+		u8 ctrl = rv8803->ctrl;
 
-		err = rv8803_write_reg(rv8803->client, RV8803_CTRL,
-				       rv8803->ctrl);
+		if (rv8803->rtc->uie_rtctimer.enabled)
+			ctrl |= RV8803_CTRL_UIE;
+		if (rv8803->rtc->aie_timer.enabled)
+			ctrl |= RV8803_CTRL_AIE;
+
+		err = rv8803_write_reg(rv8803->client, RV8803_CTRL, ctrl);
 		if (err)
 			return err;
+
+		rv8803->ctrl = ctrl;
 	}
 
 	return 0;
@@ -401,10 +435,11 @@ static int rv8803_alarm_irq_enable(struct device *dev, unsigned int enabled)
 		return err;
 
 	if (ctrl != rv8803->ctrl) {
-		rv8803->ctrl = ctrl;
-		err = rv8803_write_reg(client, RV8803_CTRL, rv8803->ctrl);
+		err = rv8803_write_reg(client, RV8803_CTRL, ctrl);
 		if (err)
 			return err;
+
+		rv8803->ctrl = ctrl;
 	}
 
 	return 0;
@@ -602,20 +637,22 @@ static int rv8803_probe(struct i2c_client *client,
 	rv8803->rtc->nvram_old_abi = true;
 	rv8803->rtc->range_min = RTC_TIMESTAMP_BEGIN_2000;
 	rv8803->rtc->range_max = RTC_TIMESTAMP_END_2099;
+	rv8803->rtc->max_user_freq = 1;
+
 	err = rtc_register_device(rv8803->rtc);
 	if (err)
 		return err;
 
 	rtc_nvmem_register(rv8803->rtc, &nvmem_cfg);
 
-	rv8803->rtc->max_user_freq = 1;
-
 	return 0;
 }
 
 static const struct i2c_device_id rv8803_id[] = {
 	{ "rv8803", rv_8803 },
+	{ "rv8804", rx_8804 },
 	{ "rx8803", rv_8803 },
+	{ "rx8804", rx_8804 },
 	{ "rx8900", rx_8900 },
 	{ }
 };
@@ -629,6 +666,14 @@ static const struct of_device_id rv8803_of_match[] = {
 	{
 		.compatible = "epson,rx8803",
 		.data = (void *)rv_8803
+	},
+	{
+		.compatible = "microcrystal,rv8804",
+		.data = (void *)rx_8804
+	},
+	{
+		.compatible = "epson,rx8804",
+		.data = (void *)rx_8804
 	},
 	{
 		.compatible = "epson,rx8900",
